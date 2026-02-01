@@ -1,14 +1,17 @@
 'use client';
 
 import React, { useState, useEffect, useRef } from 'react';
+import { supabase } from '../lib/supabase';
 
-export default function AttorneyChat() {
+export default function AttorneyChat({ user }) {
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
-  const [clientName, setClientName] = useState('');
+  const [displayName, setDisplayName] = useState('');
+  const [conversationId, setConversationId] = useState(null);
   const [isInitialized, setIsInitialized] = useState(false);
   const messagesEndRef = useRef(null);
+  const saveTimerRef = useRef(null);
 
   const scrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -18,45 +21,76 @@ export default function AttorneyChat() {
     scrollToBottom();
   }, [messages]);
 
-  // Load conversation history on mount
+  // Load profile and conversation on mount
   useEffect(() => {
-    try {
-      const savedName = localStorage.getItem('fckyes-client-name');
-      if (savedName) {
-        setClientName(savedName);
-      }
-      
-      const savedHistory = localStorage.getItem('fckyes-conversation');
-      if (savedHistory) {
-        setMessages(JSON.parse(savedHistory));
-      }
-    } catch (error) {
-      console.log('No existing history found, starting fresh');
-    }
-    setIsInitialized(true);
-  }, []);
+    async function initialize() {
+      const { data: profile } = await supabase
+        .from('profiles')
+        .select('display_name')
+        .eq('id', user.id)
+        .single();
 
-  // Save conversation history when it changes
-  useEffect(() => {
-    if (messages.length > 0 && isInitialized) {
-      try {
-        localStorage.setItem('fckyes-conversation', JSON.stringify(messages));
-      } catch (error) {
-        console.error('Failed to save history:', error);
+      if (profile) {
+        setDisplayName(profile.display_name);
       }
-    }
-  }, [messages, isInitialized]);
 
-  // Save client name when it changes
-  useEffect(() => {
-    if (clientName && isInitialized) {
-      try {
-        localStorage.setItem('fckyes-client-name', clientName);
-      } catch (error) {
-        console.error('Failed to save name:', error);
+      const { data: conversations } = await supabase
+        .from('conversations')
+        .select('*')
+        .eq('user_id', user.id)
+        .order('updated_at', { ascending: false })
+        .limit(1);
+
+      if (conversations && conversations.length > 0) {
+        setConversationId(conversations[0].id);
+        setMessages(conversations[0].messages || []);
       }
+
+      setIsInitialized(true);
     }
-  }, [clientName, isInitialized]);
+
+    initialize();
+  }, [user.id]);
+
+  // Debounced save to Supabase when messages change
+  useEffect(() => {
+    if (!isInitialized || messages.length === 0) return;
+
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+    }
+
+    saveTimerRef.current = setTimeout(async () => {
+      if (conversationId) {
+        await supabase
+          .from('conversations')
+          .update({
+            messages: messages,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', conversationId);
+      } else {
+        const { data } = await supabase
+          .from('conversations')
+          .insert({
+            user_id: user.id,
+            messages: messages,
+          })
+          .select()
+          .single();
+
+        if (data) {
+          setConversationId(data.id);
+        }
+      }
+    }, 1000);
+
+    return () => {
+      if (saveTimerRef.current) {
+        clearTimeout(saveTimerRef.current);
+      }
+    };
+  }, [messages, isInitialized, conversationId, user.id]);
 
   const sendMessage = async () => {
     if (!input.trim() || isLoading) return;
@@ -75,34 +109,30 @@ export default function AttorneyChat() {
 
       const response = await fetch('/api/chat', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           messages: apiMessages,
-          clientName: clientName,
+          clientName: displayName,
         }),
       });
 
       const data = await response.json();
-      
+
       if (data.content && data.content[0]) {
-        const assistantMessage = {
+        setMessages([...newMessages, {
           role: 'assistant',
           content: data.content[0].text
-        };
-        setMessages([...newMessages, assistantMessage]);
+        }]);
       } else if (data.error) {
         setMessages([...newMessages, {
           role: 'assistant',
-          content: `Error: ${data.error}. Please check your API key configuration.`
+          content: `Error: ${data.error}.`
         }]);
       }
     } catch (error) {
-      console.error('API Error:', error);
       setMessages([...newMessages, {
         role: 'assistant',
-        content: 'Connection error. Please check your API configuration.'
+        content: 'Connection error. Please try again.'
       }]);
     }
 
@@ -116,22 +146,12 @@ export default function AttorneyChat() {
     }
   };
 
-  const clearHistory = () => {
-    if (confirm('Clear all conversation history? This cannot be undone.')) {
+  const startNewConversation = async () => {
+    if (confirm('Start a new conversation? Your current conversation will be saved.')) {
       setMessages([]);
-      setClientName('');
-      localStorage.removeItem('fckyes-conversation');
-      localStorage.removeItem('fckyes-client-name');
+      setConversationId(null);
+      sendInitialMessage();
     }
-  };
-
-  const startNewConversation = () => {
-    if (!clientName.trim()) {
-      alert('Please enter your name first.');
-      return;
-    }
-    setMessages([]);
-    sendInitialMessage();
   };
 
   const sendInitialMessage = async () => {
@@ -139,40 +159,31 @@ export default function AttorneyChat() {
     try {
       const response = await fetch('/api/chat', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           messages: [{ role: 'user', content: 'Hello, I just connected with you as my F*CK YES attorney.' }],
-          clientName: clientName,
+          clientName: displayName,
         }),
       });
 
       const data = await response.json();
-      
+
       if (data.content && data.content[0]) {
         setMessages([
           { role: 'user', content: 'Hello, I just connected with you as my F*CK YES attorney.' },
           { role: 'assistant', content: data.content[0].text }
         ]);
-      } else if (data.error) {
-        setMessages([{
-          role: 'assistant',
-          content: `Error: ${data.error}. Please configure your API key.`
-        }]);
       }
     } catch (error) {
       console.error('API Error:', error);
-      setMessages([{
-        role: 'assistant',
-        content: 'Connection error. Please check your API configuration.'
-      }]);
     }
     setIsLoading(false);
   };
 
   const exportConversation = () => {
-    const text = messages.map(m => `${m.role === 'user' ? clientName : 'Attorney'}: ${m.content}`).join('\n\n---\n\n');
+    const text = messages.map(m =>
+      `${m.role === 'user' ? displayName : 'Attorney'}: ${m.content}`
+    ).join('\n\n---\n\n');
     const blob = new Blob([text], { type: 'text/plain' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -180,6 +191,10 @@ export default function AttorneyChat() {
     a.download = `fckyes-conversation-${new Date().toISOString().split('T')[0]}.txt`;
     a.click();
     URL.revokeObjectURL(url);
+  };
+
+  const handleLogout = async () => {
+    await supabase.auth.signOut();
   };
 
   if (!isInitialized) {
@@ -195,7 +210,7 @@ export default function AttorneyChat() {
       <div style={styles.header}>
         <div style={styles.titleSection}>
           <h1 style={styles.title}>F*CK YES</h1>
-          <span style={styles.subtitle}>Your Personal Relationship Attorney</span>
+          <span style={styles.subtitle}>Attorney for {displayName}</span>
         </div>
         <div style={styles.headerControls}>
           {messages.length > 0 && (
@@ -203,47 +218,26 @@ export default function AttorneyChat() {
               <button onClick={exportConversation} style={styles.exportButton}>
                 Export
               </button>
-              <button onClick={clearHistory} style={styles.clearButton}>
-                Clear History
+              <button onClick={startNewConversation} style={styles.clearButton}>
+                New Conversation
               </button>
             </>
           )}
+          <button onClick={handleLogout} style={styles.clearButton}>
+            Log Out
+          </button>
         </div>
       </div>
 
       {messages.length === 0 ? (
         <div style={styles.welcomeContainer}>
           <div style={styles.welcomeBox}>
-            <h2 style={styles.welcomeTitle}>Welcome to F*CK YES</h2>
+            <h2 style={styles.welcomeTitle}>Welcome back, {displayName}</h2>
             <p style={styles.welcomeText}>
-              I'm your personal relationship attorney. I'll get to know you deeply - your desires, 
-              limits, patterns, and history. When you're preparing for encounters or negotiating 
-              with others, I advocate for your interests.
+              Ready to start a new conversation with your attorney?
             </p>
-            <p style={styles.welcomeText}>
-              Everything you tell me is confidential. I only share what you explicitly authorize.
-            </p>
-            <div style={styles.nameInput}>
-              <label style={styles.nameLabel}>What should I call you?</label>
-              <input
-                type="text"
-                value={clientName}
-                onChange={(e) => setClientName(e.target.value)}
-                placeholder="Your name"
-                style={styles.nameField}
-                onKeyPress={(e) => e.key === 'Enter' && startNewConversation()}
-              />
-            </div>
-            <button 
-              onClick={startNewConversation} 
-              style={{
-                ...styles.startButton,
-                opacity: clientName.trim() ? 1 : 0.5,
-                cursor: clientName.trim() ? 'pointer' : 'not-allowed',
-              }}
-              disabled={!clientName.trim()}
-            >
-              Begin
+            <button onClick={sendInitialMessage} style={styles.startButton}>
+              Begin Session
             </button>
           </div>
         </div>
@@ -259,7 +253,7 @@ export default function AttorneyChat() {
                 }}
               >
                 <div style={styles.messageRole}>
-                  {message.role === 'user' ? clientName || 'You' : 'Your Attorney'}
+                  {message.role === 'user' ? displayName : 'Your Attorney'}
                 </div>
                 <div style={styles.messageContent}>
                   {message.content}
@@ -344,6 +338,7 @@ const styles = {
   headerControls: {
     display: 'flex',
     gap: '12px',
+    flexWrap: 'wrap',
   },
   clearButton: {
     padding: '8px 16px',
@@ -386,43 +381,22 @@ const styles = {
     backgroundColor: '#222',
     borderRadius: '8px',
     border: '1px solid #333',
+    textAlign: 'center',
   },
   welcomeTitle: {
     margin: '0 0 24px 0',
-    fontSize: '28px',
+    fontSize: '24px',
     fontWeight: '400',
     color: '#c9a227',
-    textAlign: 'center',
   },
   welcomeText: {
-    margin: '0 0 16px 0',
+    margin: '0 0 32px 0',
     fontSize: '16px',
     lineHeight: '1.7',
     color: '#bbb',
   },
-  nameInput: {
-    margin: '32px 0 24px 0',
-  },
-  nameLabel: {
-    display: 'block',
-    marginBottom: '8px',
-    fontSize: '14px',
-    color: '#888',
-  },
-  nameField: {
-    width: '100%',
-    padding: '12px 16px',
-    backgroundColor: '#1a1a1a',
-    border: '1px solid #444',
-    borderRadius: '4px',
-    color: '#e0e0e0',
-    fontSize: '16px',
-    fontFamily: 'inherit',
-    boxSizing: 'border-box',
-  },
   startButton: {
-    width: '100%',
-    padding: '14px 24px',
+    padding: '14px 48px',
     backgroundColor: '#c9a227',
     border: 'none',
     borderRadius: '4px',
