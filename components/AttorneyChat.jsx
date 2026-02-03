@@ -10,6 +10,10 @@ export default function AttorneyChat({ user }) {
   const [displayName, setDisplayName] = useState('');
   const [conversationId, setConversationId] = useState(null);
   const [isInitialized, setIsInitialized] = useState(false);
+  const [synthesisDoc, setSynthesisDoc] = useState(null);
+  const [showSynthesis, setShowSynthesis] = useState(false);
+  const [shareLink, setShareLink] = useState(null);
+  const [isGenerating, setIsGenerating] = useState(false);
   const messagesEndRef = useRef(null);
   const saveTimerRef = useRef(null);
 
@@ -21,7 +25,6 @@ export default function AttorneyChat({ user }) {
     scrollToBottom();
   }, [messages]);
 
-  // Load profile and conversation on mount
   useEffect(() => {
     async function initialize() {
       const { data: profile } = await supabase
@@ -52,7 +55,6 @@ export default function AttorneyChat({ user }) {
     initialize();
   }, [user.id]);
 
-  // Debounced save to Supabase when messages change
   useEffect(() => {
     if (!isInitialized || messages.length === 0) return;
 
@@ -150,6 +152,9 @@ export default function AttorneyChat({ user }) {
     if (confirm('Start a new conversation? Your current conversation will be saved.')) {
       setMessages([]);
       setConversationId(null);
+      setSynthesisDoc(null);
+      setShareLink(null);
+      setShowSynthesis(false);
       sendInitialMessage();
     }
   };
@@ -178,6 +183,73 @@ export default function AttorneyChat({ user }) {
       console.error('API Error:', error);
     }
     setIsLoading(false);
+  };
+
+  const generateSynthesis = async () => {
+    if (messages.length < 4) {
+      alert('Have more conversation with your attorney first. They need enough context to generate a useful document.');
+      return;
+    }
+
+    setIsGenerating(true);
+
+    try {
+      const response = await fetch('/api/synthesis', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          type: 'generate',
+          messages: messages,
+          clientName: displayName,
+        }),
+      });
+
+      const data = await response.json();
+
+      if (data.content && data.content[0]) {
+        const content = data.content[0].text;
+        setSynthesisDoc(content);
+        setShowSynthesis(true);
+        setShareLink(null);
+      }
+    } catch (error) {
+      console.error('Synthesis Error:', error);
+      alert('Failed to generate synthesis document. Please try again.');
+    }
+
+    setIsGenerating(false);
+  };
+
+  const saveSynthesis = async () => {
+    if (!synthesisDoc) return;
+
+    const token = crypto.randomUUID();
+
+    const { data, error } = await supabase
+      .from('synthesis_documents')
+      .insert({
+        user_id: user.id,
+        conversation_id: conversationId,
+        content: synthesisDoc,
+        is_shared: true,
+        share_token: token,
+      })
+      .select()
+      .single();
+
+    if (data) {
+      const link = `${window.location.origin}/shared/${token}`;
+      setShareLink(link);
+    } else {
+      alert('Failed to save document. Please try again.');
+    }
+  };
+
+  const copyShareLink = () => {
+    if (shareLink) {
+      navigator.clipboard.writeText(shareLink);
+      alert('Link copied to clipboard!');
+    }
   };
 
   const exportConversation = () => {
@@ -215,6 +287,16 @@ export default function AttorneyChat({ user }) {
         <div style={styles.headerControls}>
           {messages.length > 0 && (
             <>
+              <button
+                onClick={generateSynthesis}
+                disabled={isGenerating}
+                style={{
+                  ...styles.synthesisButton,
+                  opacity: isGenerating ? 0.5 : 1,
+                }}
+              >
+                {isGenerating ? 'Generating...' : 'Generate Synthesis'}
+              </button>
               <button onClick={exportConversation} style={styles.exportButton}>
                 Export
               </button>
@@ -223,11 +305,50 @@ export default function AttorneyChat({ user }) {
               </button>
             </>
           )}
+          <a href="/documents" style={styles.docsLink}>My Documents</a>
+          <a href="/synthesize" style={styles.docsLink}>Synthesize</a>
           <button onClick={handleLogout} style={styles.clearButton}>
             Log Out
           </button>
         </div>
       </div>
+
+      {/* Synthesis Document Modal */}
+      {showSynthesis && synthesisDoc && (
+        <div style={styles.modalOverlay} onClick={() => setShowSynthesis(false)}>
+          <div style={styles.modal} onClick={(e) => e.stopPropagation()}>
+            <div style={styles.modalHeader}>
+              <h2 style={styles.modalTitle}>Your Synthesis Input Document</h2>
+              <button onClick={() => setShowSynthesis(false)} style={styles.modalClose}>✕</button>
+            </div>
+            <div style={styles.modalContent}>
+              <pre style={styles.synthesisContent}>{synthesisDoc}</pre>
+            </div>
+            <div style={styles.modalActions}>
+              {!shareLink ? (
+                <button onClick={saveSynthesis} style={styles.shareButton}>
+                  Save & Create Share Link
+                </button>
+              ) : (
+                <div style={styles.shareLinkContainer}>
+                  <input
+                    type="text"
+                    value={shareLink}
+                    readOnly
+                    style={styles.shareLinkInput}
+                  />
+                  <button onClick={copyShareLink} style={styles.copyButton}>
+                    Copy
+                  </button>
+                </div>
+              )}
+              <button onClick={() => setShowSynthesis(false)} style={styles.clearButton}>
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {messages.length === 0 ? (
         <div style={styles.welcomeContainer}>
@@ -339,6 +460,7 @@ const styles = {
     display: 'flex',
     gap: '12px',
     flexWrap: 'wrap',
+    alignItems: 'center',
   },
   clearButton: {
     padding: '8px 16px',
@@ -358,6 +480,27 @@ const styles = {
     borderRadius: '4px',
     cursor: 'pointer',
     fontSize: '12px',
+    fontFamily: 'inherit',
+  },
+  synthesisButton: {
+    padding: '8px 16px',
+    backgroundColor: '#c9a227',
+    border: 'none',
+    color: '#111',
+    borderRadius: '4px',
+    cursor: 'pointer',
+    fontSize: '12px',
+    fontWeight: '600',
+    fontFamily: 'inherit',
+    letterSpacing: '0.5px',
+  },
+  docsLink: {
+    padding: '8px 16px',
+    color: '#888',
+    fontSize: '12px',
+    textDecoration: 'none',
+    border: '1px solid #444',
+    borderRadius: '4px',
     fontFamily: 'inherit',
   },
   loading: {
@@ -477,5 +620,107 @@ const styles = {
     cursor: 'pointer',
     fontFamily: 'inherit',
     letterSpacing: '1px',
+  },
+  // Modal styles
+  modalOverlay: {
+    position: 'fixed',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    backgroundColor: 'rgba(0,0,0,0.8)',
+    display: 'flex',
+    justifyContent: 'center',
+    alignItems: 'center',
+    zIndex: 1000,
+    padding: '24px',
+  },
+  modal: {
+    backgroundColor: '#222',
+    borderRadius: '8px',
+    border: '1px solid #444',
+    maxWidth: '700px',
+    width: '100%',
+    maxHeight: '80vh',
+    display: 'flex',
+    flexDirection: 'column',
+  },
+  modalHeader: {
+    display: 'flex',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    padding: '20px 24px',
+    borderBottom: '1px solid #333',
+  },
+  modalTitle: {
+    margin: 0,
+    fontSize: '18px',
+    color: '#c9a227',
+    fontWeight: '400',
+  },
+  modalClose: {
+    background: 'none',
+    border: 'none',
+    color: '#888',
+    fontSize: '20px',
+    cursor: 'pointer',
+  },
+  modalContent: {
+    flex: 1,
+    overflowY: 'auto',
+    padding: '24px',
+  },
+  synthesisContent: {
+    whiteSpace: 'pre-wrap',
+    fontFamily: "'Libre Baskerville', Georgia, serif",
+    fontSize: '14px',
+    lineHeight: '1.8',
+    color: '#ccc',
+    margin: 0,
+  },
+  modalActions: {
+    padding: '16px 24px',
+    borderTop: '1px solid #333',
+    display: 'flex',
+    gap: '12px',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+  },
+  shareButton: {
+    padding: '10px 20px',
+    backgroundColor: '#c9a227',
+    border: 'none',
+    borderRadius: '4px',
+    color: '#111',
+    fontSize: '14px',
+    fontWeight: '600',
+    cursor: 'pointer',
+    fontFamily: 'inherit',
+  },
+  shareLinkContainer: {
+    display: 'flex',
+    gap: '8px',
+    flex: 1,
+  },
+  shareLinkInput: {
+    flex: 1,
+    padding: '8px 12px',
+    backgroundColor: '#1a1a1a',
+    border: '1px solid #444',
+    borderRadius: '4px',
+    color: '#c9a227',
+    fontSize: '13px',
+    fontFamily: 'monospace',
+  },
+  copyButton: {
+    padding: '8px 16px',
+    backgroundColor: '#c9a227',
+    border: 'none',
+    borderRadius: '4px',
+    color: '#111',
+    fontSize: '13px',
+    fontWeight: '600',
+    cursor: 'pointer',
+    fontFamily: 'inherit',
   },
 };
